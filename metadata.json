@@ -1,0 +1,6 @@
+{
+  "name": "Meal Prepper",
+  "description": "Smart meal prep assistant with multi-kitchen inventory tracking, calorie/macro intake suggestions, and photo recipe scanning.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
