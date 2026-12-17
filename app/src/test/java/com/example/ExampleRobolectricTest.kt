@@ -1260,6 +1260,63 @@ class ExampleRobolectricTest {
         assertTrue(firstSpanishStep.title != firstEnglishStep.title)
         assertTrue(firstSpanishStep.description != firstEnglishStep.description)
     }
+
+    @Test
+    fun `test OCR legibility gate rejects gibberish and accepts valid recipe text`() {
+        val sidewaysGibberish = """
+            | / . ,
+            l I o e
+            x # ~ ^
+            m n b v c
+            $12.99
+            0041 9912
+        """.trimIndent()
+        val reportGibberish = com.example.ai.RecipeScannerHelper.evaluateOcrLegibility(sidewaysGibberish)
+        assertFalse("Sideways & symbol gibberish must be rejected", reportGibberish.isLegible)
+        assertEquals(0, com.example.ai.RecipeScannerHelper.filterReadableOcrLines(sidewaysGibberish).size)
+        assertEquals(0, com.example.ai.RecipeScannerHelper.parseOcrTextToInventoryItems(sidewaysGibberish, 1L).size)
+
+        val validSpanishRecipe = """
+            Pechuga con Espinacas
+            Ingredientes:
+            - 200 g Pechuga de Pollo
+            - 1/2 taza de Avena
+            - 2 latas de Frijoles Negros
+            SUBTOTAL $14.50
+            | l x .
+            TOTAL $16.82
+        """.trimIndent()
+
+        val reportValid = com.example.ai.RecipeScannerHelper.evaluateOcrLegibility(validSpanishRecipe)
+        assertTrue("Readable Spanish recipe text must pass legibility gate", reportValid.isLegible)
+        assertTrue("Legible text score must beat gibberish", reportValid.score > reportGibberish.score)
+
+        val cleanItems = com.example.ai.RecipeScannerHelper.parseOcrTextToInventoryItems(validSpanishRecipe, 1L)
+        assertFalse("Receipt lines & gibberish must be filtered out", cleanItems.any {
+            it.name.contains("subtotal", true) || it.name.contains("total", true) || it.name.contains("|")
+        })
+
+        val oatsItem = cleanItems.firstOrNull { it.name.contains("Avena", true) }
+        org.junit.Assert.assertNotNull(oatsItem)
+        assertEquals(0.5, oatsItem!!.quantity, 0.01)
+        assertEquals("cups", oatsItem.unit)
+
+        val beansItem = cleanItems.firstOrNull { it.name.contains("Frijoles", true) }
+        org.junit.Assert.assertNotNull(beansItem)
+        assertEquals("cans", beansItem!!.unit)
+    }
+
+    @Test
+    fun `test rotateBitmap rotates sensor-landscape image upright to portrait`() {
+        val landscapeBitmap = android.graphics.Bitmap.createBitmap(200, 100, android.graphics.Bitmap.Config.ARGB_8888)
+        val rotated = com.example.ai.RecipeScannerHelper.rotateBitmap(landscapeBitmap, 90f)
+        assertEquals(100, rotated.width)
+        assertEquals(200, rotated.height)
+
+        val same = com.example.ai.RecipeScannerHelper.rotateBitmap(landscapeBitmap, 0f)
+        assertEquals(200, same.width)
+        assertEquals(100, same.height)
+    }
 }
 
 

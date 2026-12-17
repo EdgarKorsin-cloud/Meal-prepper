@@ -171,6 +171,9 @@ class MealPrepperViewModel(application: Application) : AndroidViewModel(applicat
     private val _scanDraft = MutableStateFlow<ScannedRecipeDraft?>(null)
     val scanDraft: StateFlow<ScannedRecipeDraft?> = _scanDraft.asStateFlow()
 
+    private val _scanError = MutableStateFlow<String?>(null)
+    val scanError: StateFlow<String?> = _scanError.asStateFlow()
+
     // Common Ingredients Database
     val commonIngredients: StateFlow<List<IngredientNutritionEntity>> = repository.commonIngredients
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -612,6 +615,7 @@ class MealPrepperViewModel(application: Application) : AndroidViewModel(applicat
     fun scanRecipePhoto(context: Context, imageUri: Uri? = null, bitmap: Bitmap? = null) {
         viewModelScope.launch {
             _isScanning.value = true
+            _scanError.value = null
             val result = RecipeScannerHelper.analyzeRecipePhoto(context, imageUri, bitmap)
             result.fold(
                 onSuccess = { draft ->
@@ -619,6 +623,12 @@ class MealPrepperViewModel(application: Application) : AndroidViewModel(applicat
                     _isScanning.value = false
                 },
                 onFailure = {
+                    val isEs = _currentLanguage.value == AppLanguage.ES_LATAM
+                    _scanError.value = if (isEs) {
+                        "No se detectó texto legible en la foto. Enfoca la receta con buena luz e intenta de nuevo."
+                    } else {
+                        "No clear readable text found in photo. Hold steady over printed text with good lighting."
+                    }
                     _isScanning.value = false
                 }
             )
@@ -627,6 +637,10 @@ class MealPrepperViewModel(application: Application) : AndroidViewModel(applicat
 
     fun clearScanDraft() {
         _scanDraft.value = null
+    }
+
+    fun clearScanError() {
+        _scanError.value = null
     }
 
     // --- Suggestion Engine ---

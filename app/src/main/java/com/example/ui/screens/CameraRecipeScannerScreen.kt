@@ -7,12 +7,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
+import android.view.MotionEvent
+import android.view.Surface
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -107,6 +110,7 @@ import com.example.data.model.KitchenEntity
 import com.example.data.model.RecipeIngredient
 import com.example.ui.MealPrepperViewModel
 import com.example.ui.i18n.AppLanguage
+import com.example.ui.i18n.localizedMealType
 import com.example.ui.i18n.localizedPantryCategory
 import com.example.ui.i18n.localizedUnitLabel
 import com.example.ui.theme.BrandBlueActive
@@ -120,13 +124,9 @@ import com.example.ui.theme.MacroCalorie
 import com.example.ui.theme.MacroCarbs
 import com.example.ui.theme.MacroFat
 import com.example.ui.theme.MacroProtein
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.Executors
 
 enum class ScanTargetMode(val label: String, val labelEs: String, val description: String) {
     RECIPE_CARD("Recipe Card", "Tarjeta de Receta", "Scans title, ingredients, steps & computes macros"),
@@ -188,12 +188,14 @@ fun CameraRecipeScannerScreen(
     // CameraX runtime state
     var camera by remember { mutableStateOf<Camera?>(null) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
     var isFrontCamera by remember { mutableStateOf(false) }
     var isTorchEnabled by remember { mutableStateOf(false) }
 
     // Processing & scan results
     var isProcessing by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var lastRecognizedOcrText by remember { mutableStateOf<String?>(null) }
     var autoAddedRecipeId by remember { mutableStateOf<Long?>(null) }
     var autoAddedItemsCount by remember { mutableStateOf<Int?>(null) }
 
@@ -209,34 +211,92 @@ fun CameraRecipeScannerScreen(
     var editIngredients by remember { mutableStateOf<List<RecipeIngredient>>(emptyList()) }
     var editInstructions by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    // Text Recognizer client from ML Kit
-    val textRecognizer = remember {
-        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    }
+    // Rebind CameraX whenever camera permission or front/back selection changes
+    LaunchedEffect(hasCameraPermission, isFrontCamera, previewViewRef) {
+        val pv = previewViewRef ?: return@LaunchedEffect
+        if (!hasCameraPermission) return@LaunchedEffect
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+        cameraProviderFuture.addListener({
+            try {
+                val cameraProvider = cameraProviderFuture.get()
+                val rotation = pv.display?.rotation ?: Surface.ROTATION_0
+                val preview = Preview.Builder()
+                    .setTargetRotation(rotation)
+                    .build()
+                    .also { it.surfaceProvider = pv.surfaceProvider }
 
-    // Helper: process image bitmap via ML Kit Text Recognition
-    fun processBitmapWithMlKit(bitmap: Bitmap) {
-        isProcessing = true
-        statusMessage = if (isEs) "Leyendo texto con ML Kit sin conexión..." else "Reading text with ML Kit on-device..."
+                val capture = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setTargetRotation(rotation)
+                    .build()
+                imageCapture = capture
 
-        val inputImage = InputImage.fromBitmap(bitmap, 0)
-        textRecognizer.process(inputImage)
-            .addOnSuccessListener { visionText ->
-                val rawText = visionText.text
-                if (rawText.isBlank()) {
-                    isProcessing = false
-                    statusMessage = if (isEs) {
-                        "No se encontró texto legible. Acerca la tarjeta o mejora la iluminación."
-                    } else {
-                        "No legible text found. Please align closer or use good lighting."
-                    }
-                    return@addOnSuccessListener
+                val cameraSelector = if (isFrontCamera) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
                 }
 
-                coroutineScope.launch(Dispatchers.Default) {
-                    if (scanMode == ScanTargetMode.RECIPE_CARD) {
-                        val draft = RecipeScannerHelper.parseOcrTextToRecipeDraft(rawText)
-                        withContext(Dispatchers.Main) {
+                cameraProvider.unbindAll()
+                camera = cameraProvider.bindToLifecycle(
+                    lifecycleOwner,
+                    cameraSelector,
+                    preview,
+                    capture
+                )
+            } catch (exc: Exception) {
+                Log.e("CameraScanner", "Use case binding failed", exc)
+            }
+        }, ContextCompat.getMainExecutor(context))
+    }
+
+    // Helper: process image bitmap via orientation-aware & legibility-checked ML Kit Text Recognition
+    fun processBitmapWithMlKit(bitmap: Bitmap, rotationDegrees: Int = 0) {
+        isProcessing = true
+        autoAddedRecipeId = null
+        autoAddedItemsCount = null
+        statusMessage = if (isEs) "Analizando texto con ML Kit sin conexión..." else "Reading text with ML Kit on-device..."
+
+        coroutineScope.launch(Dispatchers.Default) {
+            try {
+                val cleanText = RecipeScannerHelper.recognizeBestOcrText(
+                    bitmap = bitmap,
+                    initialRotationDegrees = rotationDegrees
+                )
+                if (cleanText.isNullOrBlank()) {
+                    withContext(Dispatchers.Main) {
+                        lastRecognizedOcrText = null
+                        scannedRecipeDraft = null
+                        scannedInventoryItems = emptyList()
+                        isProcessing = false
+                        statusMessage = if (isEs) {
+                            "No se detectó texto legible. Enfoca la tarjeta con buena luz y mantén la cámara estable."
+                        } else {
+                            "No readable text detected. Hold steady over printed text with good lighting and try again."
+                        }
+                    }
+                    return@launch
+                }
+
+                if (scanMode == ScanTargetMode.RECIPE_CARD) {
+                    val draft = RecipeScannerHelper.parseOcrTextToRecipeDraft(cleanText)
+                    withContext(Dispatchers.Main) {
+                        lastRecognizedOcrText = cleanText
+                        if (draft.ingredients.isEmpty()) {
+                            scannedRecipeDraft = draft
+                            editTitle = draft.title
+                            editCategory = draft.category
+                            editServings = draft.servings.toString()
+                            editPrepMinutes = draft.prepMinutes.toString()
+                            editIngredients = draft.ingredients
+                            editInstructions = draft.instructions
+                            statusMessage = if (isEs) {
+                                "Texto detectado, pero sin ingredientes claros. Revisa o vuelve a escanear."
+                            } else {
+                                "Text found, but no clear ingredients matched. Review or rescan closer."
+                            }
+                            isProcessing = false
+                        } else {
                             scannedRecipeDraft = draft
                             editTitle = draft.title
                             editCategory = draft.category
@@ -269,49 +329,51 @@ fun CameraRecipeScannerScreen(
                                 isProcessing = false
                             }
                         }
-                    } else {
-                        // Scan ingredients list mode
-                        val items = RecipeScannerHelper.parseOcrTextToInventoryItems(
-                            ocrText = rawText,
-                            kitchenId = activeKitchen?.id ?: 0
-                        )
-                        withContext(Dispatchers.Main) {
-                            scannedInventoryItems = items
-                            if (autoAddToRoom && items.isNotEmpty()) {
-                                viewModel.addInventoryItems(items) { count ->
-                                    autoAddedItemsCount = count
-                                    statusMessage = if (isEs) {
-                                        "✓ ¡Se agregaron $count ingredientes a la Despensa!"
-                                    } else {
-                                        "✓ Added $count ingredients to Kitchen Pantry in Room!"
-                                    }
-                                    isProcessing = false
-                                }
-                            } else {
-                                statusMessage = if (items.isNotEmpty()) {
-                                    if (isEs) {
-                                        "Se encontraron ${items.size} ingredientes. Revisa y guarda en Despensa."
-                                    } else {
-                                        "Found ${items.size} ingredients. Review & tap Save to Pantry."
-                                    }
+                    }
+                } else {
+                    val items = RecipeScannerHelper.parseOcrTextToInventoryItems(
+                        ocrText = cleanText,
+                        kitchenId = activeKitchen?.id ?: 0
+                    )
+                    withContext(Dispatchers.Main) {
+                        lastRecognizedOcrText = cleanText
+                        scannedInventoryItems = items
+                        if (autoAddToRoom && items.isNotEmpty()) {
+                            viewModel.addInventoryItems(items) { count ->
+                                autoAddedItemsCount = count
+                                statusMessage = if (isEs) {
+                                    "✓ ¡Se agregaron $count ingredientes a la Despensa!"
                                 } else {
-                                    if (isEs) {
-                                        "No se identificaron ingredientes. Intenta mejorar la luz."
-                                    } else {
-                                        "Could not identify ingredients. Try adjusting lighting."
-                                    }
+                                    "✓ Added $count ingredients to Kitchen Pantry in Room!"
                                 }
                                 isProcessing = false
                             }
+                        } else {
+                            statusMessage = if (items.isNotEmpty()) {
+                                if (isEs) {
+                                    "Se encontraron ${items.size} ingredientes. Revisa y guarda en Despensa."
+                                } else {
+                                    "Found ${items.size} ingredients. Review & tap Save to Pantry."
+                                }
+                            } else {
+                                if (isEs) {
+                                    "No se identificaron ingredientes claros. Acerca la lista con buena luz."
+                                } else {
+                                    "Could not identify clear ingredients. Hold closer with good lighting."
+                                }
+                            }
+                            isProcessing = false
                         }
                     }
                 }
-            }
-            .addOnFailureListener { e ->
-                isProcessing = false
-                statusMessage = if (isEs) "Error en OCR ML Kit: ${e.message}" else "ML Kit OCR failed: ${e.message}"
+            } catch (e: Exception) {
                 Log.e("CameraScanner", "Text recognition failed", e)
+                withContext(Dispatchers.Main) {
+                    isProcessing = false
+                    statusMessage = if (isEs) "Error en OCR ML Kit: ${e.message}" else "ML Kit OCR failed: ${e.message}"
+                }
             }
+        }
     }
 
     // Trigger CameraX shutter capture
@@ -333,34 +395,38 @@ fun CameraRecipeScannerScreen(
             executor,
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(imageProxy: ImageProxy) {
+                    val rotationDegrees = imageProxy.imageInfo.rotationDegrees
                     val bitmap = imageProxy.toBitmap()
                     imageProxy.close()
-                    processBitmapWithMlKit(bitmap)
+                    processBitmapWithMlKit(bitmap, rotationDegrees)
                 }
 
                 override fun onError(exception: ImageCaptureException) {
                     isProcessing = false
-                    statusMessage = "Photo capture failed: ${exception.message}"
+                    statusMessage = if (isEs) "Error al capturar foto: ${exception.message}" else "Photo capture failed: ${exception.message}"
                     Log.e("CameraScanner", "Capture error", exception)
                 }
             }
         )
     }
 
-    // Gallery Picker as flexible backup
+    // Gallery Picker as flexible backup with EXIF orientation support
     val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
-            try {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val bitmap = BitmapFactory.decodeStream(stream)
-                    if (bitmap != null) {
-                        processBitmapWithMlKit(bitmap)
+            isProcessing = true
+            statusMessage = if (isEs) "Cargando imagen..." else "Loading selected photo..."
+            coroutineScope.launch(Dispatchers.IO) {
+                val uprightBitmap = RecipeScannerHelper.loadUprightBitmap(context, uri, 2048)
+                withContext(Dispatchers.Main) {
+                    if (uprightBitmap != null) {
+                        processBitmapWithMlKit(uprightBitmap, rotationDegrees = 0)
+                    } else {
+                        isProcessing = false
+                        statusMessage = if (isEs) "No se pudo cargar la foto seleccionada." else "Could not load selected photo."
                     }
                 }
-            } catch (e: Exception) {
-                statusMessage = if (isEs) "No se pudo cargar la foto: ${e.message}" else "Could not load selected photo: ${e.message}"
             }
         }
     }
@@ -611,43 +677,24 @@ fun CameraRecipeScannerScreen(
                 ) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         if (hasCameraPermission) {
-                            // CameraX Surface Provider View
+                            // CameraX Surface Provider View with tap-to-focus
                             AndroidView(
                                 factory = { ctx ->
-                                    val previewView = PreviewView(ctx).apply {
+                                    PreviewView(ctx).apply {
                                         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                                        setOnTouchListener { view, event ->
+                                            if (event.action == MotionEvent.ACTION_UP) {
+                                                val point = meteringPointFactory.createPoint(event.x, event.y)
+                                                val action = FocusMeteringAction.Builder(point).build()
+                                                camera?.cameraControl?.startFocusAndMetering(action)
+                                                view.performClick()
+                                            }
+                                            true
+                                        }
+                                    }.also { pv ->
+                                        previewViewRef = pv
                                     }
-                                    val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                                    cameraProviderFuture.addListener({
-                                        val cameraProvider = cameraProviderFuture.get()
-                                        val preview = Preview.Builder().build().also {
-                                            it.surfaceProvider = previewView.surfaceProvider
-                                        }
-
-                                        val capture = ImageCapture.Builder()
-                                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                                            .build()
-                                        imageCapture = capture
-
-                                        val cameraSelector = if (isFrontCamera) {
-                                            CameraSelector.DEFAULT_FRONT_CAMERA
-                                        } else {
-                                            CameraSelector.DEFAULT_BACK_CAMERA
-                                        }
-
-                                        try {
-                                            cameraProvider.unbindAll()
-                                            camera = cameraProvider.bindToLifecycle(
-                                                lifecycleOwner,
-                                                cameraSelector,
-                                                preview,
-                                                capture
-                                            )
-                                        } catch (exc: Exception) {
-                                            Log.e("CameraScanner", "Use case binding failed", exc)
-                                        }
-                                    }, ContextCompat.getMainExecutor(ctx))
-                                    previewView
                                 },
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -682,9 +729,9 @@ fun CameraRecipeScannerScreen(
 
                                 Text(
                                     text = if (scanMode == ScanTargetMode.RECIPE_CARD) {
-                                        if (isEs) "Alinea la tarjeta de receta en el marco" else "Align recipe card within frame"
+                                        if (isEs) "Toca para enfocar • Alinea la receta" else "Tap to focus • Align recipe card"
                                     } else {
-                                        if (isEs) "Alinea la lista de ingredientes en el marco" else "Align ingredients checklist within frame"
+                                        if (isEs) "Toca para enfocar • Alinea los ingredientes" else "Tap to focus • Align ingredients list"
                                     },
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -696,46 +743,54 @@ fun CameraRecipeScannerScreen(
                                 )
                             }
 
-                            // Camera Controls (Flash & Camera switch)
+                            // Camera Controls (Flash & Camera switch) with 48dp accessible touch targets
                             Row(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .padding(12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    .padding(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 IconButton(
                                     onClick = {
                                         isTorchEnabled = !isTorchEnabled
                                         camera?.cameraControl?.enableTorch(isTorchEnabled)
                                     },
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.6f))
-                                        .testTag("camerax_torch_button")
+                                    modifier = Modifier.testTag("camerax_torch_button")
                                 ) {
-                                    Icon(
-                                        imageVector = if (isTorchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
-                                        contentDescription = if (isEs) "Linterna" else "Flashlight",
-                                        tint = if (isTorchEnabled) BrandMint else Color.White,
-                                        modifier = Modifier.size(20.dp)
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.6f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isTorchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
+                                            contentDescription = if (isEs) "Linterna" else "Flashlight",
+                                            tint = if (isTorchEnabled) BrandMint else Color.White,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
                                 }
 
                                 IconButton(
                                     onClick = { isFrontCamera = !isFrontCamera },
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.6f))
-                                        .testTag("camerax_flip_camera_button")
+                                    modifier = Modifier.testTag("camerax_flip_camera_button")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Cameraswitch,
-                                        contentDescription = if (isEs) "Cambiar Cámara" else "Switch Camera",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(20.dp)
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.6f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Cameraswitch,
+                                            contentDescription = if (isEs) "Cambiar Cámara" else "Switch Camera",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
                                 }
                             }
                         } else {
@@ -882,13 +937,46 @@ fun CameraRecipeScannerScreen(
                 }
             }
 
+            // Compact Recognized OCR Text preview when legible text was extracted
+            lastRecognizedOcrText?.takeIf { it.isNotBlank() }?.let { ocrPreview ->
+                item {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("camerax_detected_text_card")
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text(
+                                text = if (isEs) "Texto Detectado (OCR)" else "Detected Text (OCR)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = BrandNavy
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = ocrPreview.lines().take(6).joinToString("\n"),
+                                fontSize = 11.sp,
+                                color = Color.DarkGray,
+                                lineHeight = 16.sp
+                            )
+                        }
+                    }
+                }
+            }
+
             // Results Section: Recipe Card Mode
             if (scanMode == ScanTargetMode.RECIPE_CARD && scannedRecipeDraft != null) {
-                val hasRecipeInput = editTitle.isNotBlank() || editIngredients.isNotEmpty()
-                // Requirement 2: All the adding and saving buttons have to change to a lighter shade of blue when the input fields have information
-                val saveButtonColor = if (hasRecipeInput) BrandBlueActive else BrandNavy
-
                 item {
+                    val hasRecipeInput = editTitle.isNotBlank() || editIngredients.isNotEmpty()
+                    // Requirement 2: All the adding and saving buttons have to change to a lighter shade of blue when the input fields have information
+                    val saveButtonColor = if (hasRecipeInput) BrandBlueActive else BrandNavy
+                    val liveServings = (editServings.toIntOrNull() ?: 2).coerceAtLeast(1)
+                    val liveNutrition = remember(editIngredients, liveServings) {
+                        NutritionEngine.estimateNutritionForIngredients(editIngredients, liveServings)
+                    }
+
                     Card(
                         shape = RoundedCornerShape(18.dp),
                         colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -956,7 +1044,7 @@ fun CameraRecipeScannerScreen(
 
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 OutlinedTextField(
-                                    value = editCategory,
+                                    value = localizedMealType(editCategory, currentLanguage),
                                     onValueChange = { editCategory = it },
                                     label = { Text(if (isEs) "Categoría" else "Category") },
                                     singleLine = true,
@@ -980,32 +1068,30 @@ fun CameraRecipeScannerScreen(
 
                             Spacer(modifier = Modifier.height(14.dp))
 
-                            // Nutrition Macros Preview
-                            scannedRecipeDraft?.let { draft ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(BrandSand.copy(alpha = 0.6f))
-                                        .padding(10.dp),
-                                    horizontalArrangement = Arrangement.SpaceAround
-                                ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text(if (isEs) "Calorías" else "Calories", fontSize = 10.sp, color = Color.Gray)
-                                        Text("${draft.calories} kcal", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MacroCalorie)
-                                    }
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text(if (isEs) "Proteína" else "Protein", fontSize = 10.sp, color = Color.Gray)
-                                        Text("${draft.proteinGrams.toInt()}g", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MacroProtein)
-                                    }
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text("Carbs", fontSize = 10.sp, color = Color.Gray)
-                                        Text("${draft.carbsGrams.toInt()}g", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MacroCarbs)
-                                    }
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text(if (isEs) "Grasas" else "Fat", fontSize = 10.sp, color = Color.Gray)
-                                        Text("${draft.fatGrams.toInt()}g", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MacroFat)
-                                    }
+                            // Live Nutrition Macros Preview
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(BrandSand.copy(alpha = 0.6f))
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceAround
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(if (isEs) "Calorías" else "Calories", fontSize = 10.sp, color = Color.Gray)
+                                    Text("${liveNutrition.calories} kcal", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MacroCalorie)
+                                }
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(if (isEs) "Proteína" else "Protein", fontSize = 10.sp, color = Color.Gray)
+                                    Text("${liveNutrition.proteinGrams.toInt()}g", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MacroProtein)
+                                }
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("Carbs", fontSize = 10.sp, color = Color.Gray)
+                                    Text("${liveNutrition.carbsGrams.toInt()}g", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MacroCarbs)
+                                }
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(if (isEs) "Grasas" else "Fat", fontSize = 10.sp, color = Color.Gray)
+                                    Text("${liveNutrition.fatGrams.toInt()}g", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MacroFat)
                                 }
                             }
 
@@ -1063,10 +1149,10 @@ fun CameraRecipeScannerScreen(
                                             category = editCategory,
                                             ingredients = editIngredients,
                                             instructions = editInstructions,
-                                            calories = draft.calories,
-                                            protein = draft.proteinGrams,
-                                            carbs = draft.carbsGrams,
-                                            fat = draft.fatGrams,
+                                            calories = liveNutrition.calories,
+                                            protein = liveNutrition.proteinGrams,
+                                            carbs = liveNutrition.carbsGrams,
+                                            fat = liveNutrition.fatGrams,
                                             source = "CameraX ML Kit"
                                         ) { newId ->
                                             autoAddedRecipeId = newId

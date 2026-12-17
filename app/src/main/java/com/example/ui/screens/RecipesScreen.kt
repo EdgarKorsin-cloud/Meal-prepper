@@ -1,10 +1,8 @@
 package com.example.ui.screens
 
-import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.result.launch
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -99,7 +97,10 @@ import com.example.ui.theme.MacroProtein
 import android.Manifest
 import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.compose.runtime.LaunchedEffect
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import com.example.data.model.UserEntity
 import com.example.ui.components.MealTimeDropdownSection
 import com.example.ui.components.MealTimeTag
@@ -151,6 +152,17 @@ fun RecipesScreen(
     var showClosingVideoAd by remember { mutableStateOf(false) }
     var pendingCloseDraftAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
+    val scanError by viewModel.scanError.collectAsStateWithLifecycle()
+    LaunchedEffect(scanError) {
+        val err = scanError
+        if (!err.isNullOrBlank()) {
+            Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+            viewModel.clearScanError()
+        }
+    }
+
+    var pendingCameraPhotoUri by remember { mutableStateOf<Uri?>(null) }
+
     // Image Pickers
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -160,11 +172,27 @@ fun RecipesScreen(
         }
     }
 
-    val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicturePreview()
-    ) { bitmap: Bitmap? ->
-        if (bitmap != null) {
-            viewModel.scanRecipePhoto(context = context, bitmap = bitmap)
+    val fullResCameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success: Boolean ->
+        val uri = pendingCameraPhotoUri
+        if (success && uri != null) {
+            viewModel.scanRecipePhoto(context = context, imageUri = uri)
+        }
+    }
+
+    fun launchFullResSystemCamera() {
+        try {
+            val photoFile = File.createTempFile("recipe_scan_", ".jpg", context.cacheDir)
+            val photoUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                photoFile
+            )
+            pendingCameraPhotoUri = photoUri
+            fullResCameraLauncher.launch(photoUri)
+        } catch (_: Exception) {
+            onOpenLiveCameraScanner()
         }
     }
 
@@ -173,7 +201,7 @@ fun RecipesScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted: Boolean ->
         if (isGranted) {
-            cameraLauncher.launch()
+            launchFullResSystemCamera()
         } else {
             Toast.makeText(
                 context,
@@ -194,7 +222,7 @@ fun RecipesScreen(
         ) == PackageManager.PERMISSION_GRANTED
 
         if (hasPermission) {
-            cameraLauncher.launch()
+            launchFullResSystemCamera()
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
